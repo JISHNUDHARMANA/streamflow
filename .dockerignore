@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+*.pyo
+*.db
+Frontend
+test
+src
+Backend/media
+Backend/uploads
+Backend/__pycache__
+.env
