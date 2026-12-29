@@ -1,6 +1,14 @@
 # StreamFlow
 
-Self-hosted video streaming and upload platform powered by React + Vite (`Nginx`), FastAPI (`Backend/main.py`), PostgreSQL, Redis, and FFmpeg.
+Self-hosted full-stack video streaming and upload platform powered by **React + Vite (`Nginx`)**, **FastAPI (`Backend/main.py`)**, **PostgreSQL**, **Redis**, and **FFmpeg**.
+
+### Key Capabilities
+
+- **HTTP `206 Partial Content` Byte-Range Streaming:** Instant video seeking and streaming directly from FastAPI with proxy-aware URL generation (`X-Forwarded-Proto` / `X-Forwarded-Host`).
+- **Resumable Chunked Uploads:** Automatic 10 MB sequential chunked uploads (`PUT /api/uploads/{id}/chunks/{index}`) above 25 MB, with restart-safe upload session recovery (`recover_interrupted_upload_sessions`).
+- **FFmpeg Media Pipeline:** Automatic metadata probing (`ffprobe`), resolution preset transcoding (`1080p`, `720p`, `480p`, `360p`), and multi-audio track muxing.
+- **Single-Owner JWT Auth & Role Enforcement:** `bcrypt`-hashed credentials, HS256 JWT tokens (`Backend/auth.py`), PostgreSQL single-owner uniqueness constraint (`uq_auth_single_owner`), and avatar uploads.
+- **Redis Per-Task Rate Limiting:** Atomic Lua fixed-window and sliding-window throttling (`Backend/rate_limiter.py`) with configurable `RATE_LIMIT_FAIL_OPEN` fallback.
 
 ---
 
@@ -114,3 +122,42 @@ Expected headers on the stream response:
 - `accept-ranges: bytes`
 - `content-range: bytes 0-1023/<TOTAL_BYTES>`
 - `content-length: 1024`
+
+---
+
+## Cloud Deployment (Railway)
+
+StreamFlow includes production `Dockerfile` and Railway config-as-code files (`railway.toml` and `Frontend/railway.toml`):
+
+1. **PostgreSQL Service:** Provision a Railway **PostgreSQL** service. Backend initializes all 9 tables, `JSONB` columns, indexes, and the single owner record automatically via `init_db()`.
+2. **Backend Service (Root Directory `/`):**
+   - Uses [railway.toml](railway.toml) -> [Backend/Dockerfile](Backend/Dockerfile) (binds `${PORT:-8000}` dynamically with `ffmpeg` and `uv`).
+   - Attach a persistent **Volume** mounted at `/app/Backend/uploads` (`MEDIA_DIR`) so uploaded videos, thumbnails, and avatars survive restarts.
+   - Configure environment variables:
+     ```ini
+     PORT=8000
+     DATABASE_URL=<PostgreSQL connection string>
+     JWT_SECRET_KEY=<32+-char random secret>
+     CORS_ORIGINS=*
+     RATE_LIMIT_ENABLED=false
+     ```
+     *(Set `RATE_LIMIT_ENABLED=true` and `REDIS_URL=<Redis connection string>` when using Redis.)*
+3. **Frontend Service (Root Directory `Frontend`):**
+   - Uses [Frontend/railway.toml](Frontend/railway.toml) -> [Frontend/Dockerfile](Frontend/Dockerfile) (`nginx:1.27-alpine` templated via `envsubst`).
+   - Set **Variables** to route API/auth traffic over Railway private networking (matching your Backend service name and port):
+     ```ini
+     PORT=8000
+     BACKEND_URL=http://${{streamflowbackend.RAILWAY_PRIVATE_DOMAIN}}:${{streamflowbackend.PORT}}
+     NGINX_RESOLVER=[fd12::10] valid=10s
+     ```
+     *(Alternatively, set `VITE_API_URL=https://<backend-domain>.up.railway.app/api/videos` to call the Backend public URL directly over HTTPS.)*
+   - Under **Settings -> Networking**, generate a public `.up.railway.app` domain targeting `PORT` (`8000`).
+
+---
+
+## Running Tests
+
+```powershell
+uv sync --dev
+uv run pytest -v
+```
