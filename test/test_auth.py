@@ -295,8 +295,20 @@ def test_profile_avatar_upload_persistence_and_delete() -> None:
             )
         assert db_avatar_url and db_avatar_url.startswith(f"/api/auth/users/{user_id}/avatar")
 
-        # /auth/me and /auth/login return the persisted avatarUrl
+        # /auth/me and /auth/login return the persisted avatarUrl (and honor X-Forwarded-* headers)
         assert client.get("/auth/me", headers=headers).json()["avatarUrl"] == avatar_url
+        proxied_me = client.get(
+            "/auth/me",
+            headers={
+                **headers,
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "stream.example.com",
+            },
+        )
+        assert proxied_me.status_code == 200
+        assert proxied_me.json()["avatarUrl"].startswith(
+            f"https://stream.example.com/api/auth/users/{user_id}/avatar"
+        )
         login_resp = client.post(
             "/auth/login", json={"username": "photouser", "password": "password123"}
         )

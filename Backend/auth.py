@@ -66,7 +66,7 @@ JWT_SECRET_KEY = os.environ.get(
     "JWT_SECRET_KEY", "streamflow-dev-jwt-secret-change-in-production-32b"
 )
 JWT_ALGORITHM = os.environ.get("JWT_ALGORITHM", "HS256")
-JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
+JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "1440"))
 
 OWNER_USERNAME = (os.environ.get("OWNER_USERNAME", "owner").strip().lower()) or "owner"
 OWNER_EMAIL = (
@@ -447,6 +447,29 @@ class TokenResponse(BaseModel):
     user: UserPublic
 
 
+def request_base_url(request: Request) -> str:
+    """Resolve client-facing base URL, honoring X-Forwarded-* proxy headers."""
+    forwarded_proto = (
+        (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    )
+    forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    host_header = forwarded_host or (request.headers.get("host") or "").strip()
+
+    if host_header:
+        scheme = (
+            forwarded_proto
+            if forwarded_proto in {"http", "https"}
+            else (request.url.scheme or "http")
+        )
+        return f"{scheme}://{host_header}".rstrip("/")
+
+    base = str(request.base_url).rstrip("/")
+    if forwarded_proto in {"http", "https"} and "://" in base:
+        _, rest = base.split("://", 1)
+        return f"{forwarded_proto}://{rest}"
+    return base
+
+
 def resolve_avatar_url(
     raw_url: Optional[str], request: Optional[Request] = None
 ) -> Optional[str]:
@@ -455,8 +478,7 @@ def resolve_avatar_url(
     if not cleaned:
         return None
     if cleaned.startswith("/") and request is not None:
-        base = str(request.base_url).rstrip("/")
-        return f"{base}{cleaned}"
+        return f"{request_base_url(request)}{cleaned}"
     return cleaned
 
 

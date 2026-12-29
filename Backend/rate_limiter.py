@@ -109,6 +109,14 @@ BASE_TASK_LIMITS: Dict[str, RateLimitRule] = {
         scope="client_or_ip",
         description="Multipart video uploads (10 uploads / 3600s 1-hour sliding window)",
     ),
+    "video_upload_chunk": RateLimitRule(
+        task="video_upload_chunk",
+        max_requests=1000,
+        window_seconds=60,
+        algorithm="sliding_window",
+        scope="client_or_ip",
+        description="Chunked upload segments for multi-GB files (1000 chunks / 60s sliding window)",
+    ),
     "video_stream": RateLimitRule(
         task="video_stream",
         max_requests=300,
@@ -571,6 +579,9 @@ def set_task_limit(
 # ---------- Request Task & Identifier Resolution ----------
 
 _STREAM_PATH_RE = re.compile(r"^/api/videos/[^/]+/stream/?$")
+_AUDIO_TRACK_PATH_RE = re.compile(r"^/api/videos/[^/]+/audio-tracks/?$")
+_UPLOAD_CHUNK_PATH_RE = re.compile(r"^/api/uploads/[^/]+/chunks/\d+/?$")
+_UPLOAD_COMPLETE_PATH_RE = re.compile(r"^/api/uploads/[^/]+/complete/?$")
 _COMMENT_PATH_RE = re.compile(r"^/api/videos/[^/]+/comments/?$")
 _ENGAGEMENT_PATH_RE = re.compile(
     r"^(/api/videos/[^/]+/(vote|save)|/api/subscriptions)/?$"
@@ -589,10 +600,16 @@ def resolve_task_for_request(method: str, path: str) -> str:
         return "auth_register"
     if verb == "POST" and clean_path in {"/auth/decode", "/auth/check-access"}:
         return "auth_decode"
-    if verb == "POST" and clean_path == "/api/videos":
+    if verb == "POST" and clean_path in {"/api/videos", "/api/uploads/init"}:
         return "video_upload"
-    if verb == "GET" and _STREAM_PATH_RE.match(clean_path):
+    if verb in {"PUT", "POST"} and _UPLOAD_CHUNK_PATH_RE.match(clean_path):
+        return "video_upload_chunk"
+    if verb == "POST" and _UPLOAD_COMPLETE_PATH_RE.match(clean_path):
+        return "engagement_write"
+    if verb in {"GET", "HEAD"} and _STREAM_PATH_RE.match(clean_path):
         return "video_stream"
+    if verb == "POST" and _AUDIO_TRACK_PATH_RE.match(clean_path):
+        return "profile_write"
     if verb == "POST" and _COMMENT_PATH_RE.match(clean_path):
         return "comment_create"
     if verb == "POST" and _ENGAGEMENT_PATH_RE.match(clean_path):
@@ -606,7 +623,7 @@ def resolve_task_for_request(method: str, path: str) -> str:
         return "profile_write"
     if verb == "DELETE":
         return "delete_action"
-    if verb == "GET" and (clean_path.startswith("/api/") or clean_path.startswith("/auth/")):
+    if verb in {"GET", "HEAD"} and (clean_path.startswith("/api/") or clean_path.startswith("/auth/")):
         return "video_read"
     return "default"
 

@@ -7,6 +7,20 @@ const HAS_BACKEND = Boolean(UPLOAD_API_ENDPOINT);
 const API_BASE_URL = UPLOAD_API_ENDPOINT
   ? UPLOAD_API_ENDPOINT.replace(/\/api\/videos\/?$/, '')
   : '';
+const CHUNK_UPLOAD_THRESHOLD_BYTES = 25 * 1024 * 1024; // >= 25 MB uses chunked uploads (safe under Cloudflare's 100 MB cap)
+const UPLOAD_CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per chunk for Cloudflare Tunnel compatibility
+const LOCAL_UPLOAD_CHUNK_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB per chunk when uploading directly on localhost
+const LOCAL_CHUNK_UPLOAD_CONCURRENCY = 2;
+const LARGE_FILE_TUNNEL_NOTICE_BYTES = 500 * 1024 * 1024; // Show localhost upload tip for >= 500 MB files over tunnel
+const UPLOAD_STATUS_POLL_INTERVAL_MS = 2000;
+const MAX_STATUS_POLL_ERRORS = 30;
+const MAX_CHUNK_UPLOAD_RETRIES = 3;
+
+function isLocalhostOrigin() {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
 
 const THEME_STORAGE_KEY = 'streamflow_theme';
 const AUTH_TOKEN_STORAGE_KEY = 'streamflow_auth_token';
@@ -32,12 +46,32 @@ function setStoredTheme(theme) {
 
 function resolveMediaUrl(url) {
   if (!url) return '';
-  if (
-    url.startsWith('http://') ||
-    url.startsWith('https://') ||
-    url.startsWith('data:') ||
-    url.startsWith('blob:')
-  ) {
+  if (url.startsWith('data:') || url.startsWith('blob:')) {
+    return url;
+  }
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    try {
+      const parsed = new URL(url);
+      if (
+        parsed.pathname.startsWith('/api/videos/') ||
+        parsed.pathname.startsWith('/api/auth/')
+      ) {
+        const currentHost =
+          typeof window !== 'undefined' ? (window.location.hostname || '').toLowerCase() : '';
+        const urlHost = (parsed.hostname || '').toLowerCase();
+        if (
+          urlHost === currentHost ||
+          urlHost === 'localhost' ||
+          urlHost === '127.0.0.1' ||
+          urlHost === 'backend'
+        ) {
+          const relPath = `${parsed.pathname}${parsed.search}`;
+          return API_BASE_URL ? `${API_BASE_URL}${relPath}` : relPath;
+        }
+      }
+    } catch {
+      // keep raw URL if unparseable
+    }
     return url;
   }
   if (url.startsWith('/') && API_BASE_URL) {
@@ -387,8 +421,9 @@ const Icon = {
 // ---------- Shared Components ----------
 
 function ThumbnailArtwork({ video, className = '' }) {
-  if (video.thumbnailUrl) {
-    return <img src={video.thumbnailUrl} alt={video.title} className={`thumb-media ${className}`} />;
+  const thumbSrc = resolveMediaUrl(video.thumbnailUrl);
+  if (thumbSrc) {
+    return <img src={thumbSrc} alt={video.title} className={`thumb-media ${className}`} />;
   }
   return (
     <div
@@ -839,11 +874,13 @@ function WatchPage({
   onAddComment,
   onDeleteComment,
   onDeleteVideo,
+  onAddAudioTrack,
   onOpenVideo,
   onNavigateHome,
   onNavigateUpload,
 }) {
   const videoRef = useRef(null);
+  const pendingMediaResumeRef = useRef(null);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [theaterMode, setTheaterMode] = useState(false);
   const [showFullDesc, setShowFullDesc] = useState(false);
@@ -853,7 +890,16 @@ function WatchPage({
   const [deletingVideo, setDeletingVideo] = useState(false);
   const [mediaError, setMediaError] = useState(false);
   const [localPreviewUrl, setLocalPreviewUrl] = useState('');
+  const [selectedQuality, setSelectedQuality] = useState('original');
+  const [selectedAudioIdx, setSelectedAudioIdx] = useState(null);
+  const [switchingMedia, setSwitchingMedia] = useState(false);
+  const [showAudioForm, setShowAudioForm] = useState(false);
+  const [audioFile, setAudioFile] = useState(null);
+  const [audioLang, setAudioLang] = useState('hin');
+  const [audioTitle, setAudioTitle] = useState('');
+  const [uploadingAudio, setUploadingAudio] = useState(false);
   const [trackedVideoId, setTrackedVideoId] = useState(video?.id);
+  const [trackedStreamUrl, setTrackedStreamUrl] = useState('');
 
   // Reset transient player state when switching videos
   if (video?.id !== trackedVideoId) {
@@ -863,6 +909,12 @@ function WatchPage({
     setLocalPreviewUrl('');
     setConfirmDeleteVideo(false);
     setDeletingVideo(false);
+    setSelectedQuality('original');
+    setSelectedAudioIdx(null);
+    setSwitchingMedia(false);
+    setShowAudioForm(false);
+    setAudioFile(null);
+    setAudioTitle('');
   }
 
   // Revoke previous ad-hoc local preview URL on change or unmount
@@ -923,7 +975,92 @@ function WatchPage({
     );
   }
 
-  const activeStreamUrl = localPreviewUrl || video.streamUrl;
+  const baseStreamUrl = resolveMediaUrl(video.streamUrl || '');
+  const resolvedPosterUrl = resolveMediaUrl(video.thumbnailUrl || '');
+  const isServerStream =
+    !localPreviewUrl &&
+    Boolean(baseStreamUrl) &&
+    /\/api\/videos\/[^/]+\/stream/.test(baseStreamUrl);
+
+  const audioTracks = Array.isArray(video.audioTracks) ? video.audioTracks : [];
+  const defaultAudioIdx =
+    audioTracks.find((t) => t.default)?.index ?? audioTracks[0]?.index ?? null;
+  const effectiveAudioIdx = selectedAudioIdx !== null ? selectedAudioIdx : defaultAudioIdx;
+
+  const rawResolutions =
+    Array.isArray(video.resolutions) && video.resolutions.length > 0
+      ? video.resolutions
+      : ['original'];
+  const resolutionOptions =
+    isServerStream && rawResolutions.length <= 1 && !(video.sourceHeight > 0)
+      ? ['original', '720p', '480p', '360p']
+      : rawResolutions;
+  const activeQuality = resolutionOptions.includes(selectedQuality)
+    ? selectedQuality
+    : 'original';
+
+  let activeStreamUrl = localPreviewUrl || baseStreamUrl;
+  if (isServerStream && activeStreamUrl) {
+    const query = new URLSearchParams();
+    if (activeQuality !== 'original') {
+      query.set('quality', activeQuality);
+    }
+    if (
+      effectiveAudioIdx !== null &&
+      (selectedAudioIdx !== null
+        ? selectedAudioIdx !== defaultAudioIdx || effectiveAudioIdx !== 0
+        : effectiveAudioIdx !== 0)
+    ) {
+      query.set('audio', String(effectiveAudioIdx));
+    }
+    const qs = query.toString();
+    if (qs) {
+      activeStreamUrl = `${baseStreamUrl}${baseStreamUrl.includes('?') ? '&' : '?'}${qs}`;
+    }
+  }
+
+  if (activeStreamUrl !== trackedStreamUrl) {
+    setTrackedStreamUrl(activeStreamUrl);
+    if (mediaError) {
+      setMediaError(false);
+    }
+  }
+
+  const switchMediaVariant = (nextQuality, nextAudioIdx) => {
+    const el = videoRef.current;
+    if (el) {
+      pendingMediaResumeRef.current = {
+        time: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+        autoPlay: !el.paused && !el.ended,
+      };
+    }
+    setMediaError(false);
+    setSwitchingMedia(true);
+    setSelectedQuality(nextQuality);
+    setSelectedAudioIdx(nextAudioIdx);
+  };
+
+  const handleAudioUploadSubmit = async (e) => {
+    e.preventDefault();
+    if (!audioFile || uploadingAudio || !onAddAudioTrack) return;
+    setUploadingAudio(true);
+    try {
+      const updated = await onAddAudioTrack(video.id, audioFile, audioLang, audioTitle);
+      if (updated) {
+        const tracks = updated.audioTracks || [];
+        const newestIdx = tracks.length > 0 ? tracks[tracks.length - 1].index : null;
+        setShowAudioForm(false);
+        setAudioFile(null);
+        setAudioTitle('');
+        if (newestIdx !== null) {
+          switchMediaVariant(activeQuality, newestIdx);
+        }
+      }
+    } finally {
+      setUploadingAudio(false);
+    }
+  };
+
   const displayedLikes = video.likes;
 
   const upNextVideos = allVideos
@@ -966,12 +1103,30 @@ function WatchPage({
               ref={videoRef}
               key={activeStreamUrl}
               src={activeStreamUrl}
-              poster={video.thumbnailUrl || undefined}
+              poster={resolvedPosterUrl || undefined}
               controls
               playsInline
               preload="metadata"
               className="video-player"
-              onError={() => setMediaError(true)}
+              onLoadedMetadata={(e) => {
+                const el = e.currentTarget;
+                el.playbackRate = playbackRate;
+                const resume = pendingMediaResumeRef.current;
+                if (resume) {
+                  pendingMediaResumeRef.current = null;
+                  if (Number.isFinite(el.duration) && resume.time > 0) {
+                    el.currentTime = Math.min(resume.time, el.duration);
+                  }
+                  if (resume.autoPlay) {
+                    el.play().catch(() => {});
+                  }
+                }
+              }}
+              onCanPlay={() => setSwitchingMedia(false)}
+              onError={() => {
+                setSwitchingMedia(false);
+                setMediaError(true);
+              }}
             />
           ) : (
             <div className="player-placeholder">
@@ -1041,15 +1196,128 @@ function WatchPage({
                 +10s
               </button>
             </div>
-            <button
-              type="button"
-              className={`mini-pill ${theaterMode ? 'mini-pill-active' : ''}`}
-              onClick={() => setTheaterMode((prev) => !prev)}
-            >
-              {theaterMode ? 'Exit Theater' : 'Theater Mode'}
-            </button>
+            <div className="player-toolbar-group">
+              {switchingMedia && (
+                <span className="toolbar-label">Processing via FFmpeg...</span>
+              )}
+              {isServerStream && (
+                <label className="toolbar-select-wrap">
+                  <span className="toolbar-label">Quality:</span>
+                  <select
+                    className="toolbar-select"
+                    aria-label="Video resolution"
+                    value={activeQuality}
+                    onChange={(e) => switchMediaVariant(e.target.value, effectiveAudioIdx)}
+                  >
+                    {resolutionOptions.map((resOpt) => (
+                      <option key={resOpt} value={resOpt}>
+                        {resOpt === 'original'
+                          ? video.sourceHeight > 0
+                            ? `Original (${video.sourceHeight}p)`
+                            : 'Original'
+                          : resOpt}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {isServerStream && audioTracks.length > 0 && (
+                <label className="toolbar-select-wrap">
+                  <span className="toolbar-label">Audio:</span>
+                  <select
+                    className="toolbar-select"
+                    aria-label="Audio track language"
+                    value={effectiveAudioIdx ?? 0}
+                    onChange={(e) =>
+                      switchMediaVariant(activeQuality, Number(e.target.value))
+                    }
+                  >
+                    {audioTracks.map((track) => (
+                      <option key={track.index} value={track.index}>
+                        {track.label}
+                        {track.language && track.language !== 'und'
+                          ? ` (${track.language})`
+                          : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {canDeleteVideo && isServerStream && onAddAudioTrack && (
+                <button
+                  type="button"
+                  className={`mini-pill ${showAudioForm ? 'mini-pill-active' : ''}`}
+                  onClick={() => setShowAudioForm((prev) => !prev)}
+                >
+                  + Audio Track
+                </button>
+              )}
+              <button
+                type="button"
+                className={`mini-pill ${theaterMode ? 'mini-pill-active' : ''}`}
+                onClick={() => setTheaterMode((prev) => !prev)}
+              >
+                {theaterMode ? 'Exit Theater' : 'Theater Mode'}
+              </button>
+            </div>
           </div>
         </div>
+
+        {showAudioForm && isServerStream && canDeleteVideo && (
+          <form className="audio-track-panel" onSubmit={handleAudioUploadSubmit}>
+            <div className="audio-track-panel-head">
+              <strong>Add Multi-Audio Language Track (muxed with FFmpeg)</strong>
+              <button
+                type="button"
+                className="text-btn"
+                onClick={() => setShowAudioForm(false)}
+              >
+                Close
+              </button>
+            </div>
+            <div className="audio-track-fields">
+              <label className="btn btn-secondary file-trigger">
+                <span>{audioFile ? audioFile.name : 'Choose Audio File (.mp3/.wav/.aac/.m4a)'}</span>
+                <input
+                  type="file"
+                  accept="audio/*"
+                  hidden
+                  onChange={(e) => setAudioFile(e.target.files?.[0] || null)}
+                />
+              </label>
+              <select
+                className="toolbar-select audio-lang-select"
+                aria-label="Audio language"
+                value={audioLang}
+                onChange={(e) => setAudioLang(e.target.value)}
+              >
+                <option value="eng">English (eng)</option>
+                <option value="hin">Hindi (hin)</option>
+                <option value="spa">Spanish (spa)</option>
+                <option value="fra">French (fra)</option>
+                <option value="deu">German (deu)</option>
+                <option value="jpn">Japanese (jpn)</option>
+                <option value="kor">Korean (kor)</option>
+                <option value="tam">Tamil (tam)</option>
+                <option value="tel">Telugu (tel)</option>
+              </select>
+              <input
+                type="text"
+                className="input-field audio-title-input"
+                placeholder="Optional track label (e.g. Hindi Dub)"
+                value={audioTitle}
+                onChange={(e) => setAudioTitle(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!audioFile || uploadingAudio}
+              >
+                {uploadingAudio ? 'Muxing...' : 'Add Track'}
+              </button>
+            </div>
+          </form>
+        )}
 
         <h1 className="watch-title">{video.title}</h1>
 
@@ -1287,18 +1555,48 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [uploadStatusText, setUploadStatusText] = useState('');
+  const [pendingSession, setPendingSession] = useState(null);
   const [error, setError] = useState('');
+
+  const isLocalUploadConnection =
+    isLocalhostOrigin() ||
+    API_BASE_URL.startsWith('http://localhost') ||
+    API_BASE_URL.startsWith('http://127.0.0.1');
 
   // Track whether the preview ObjectURL was handed off to App state on publish
   const publishedRef = useRef(false);
   const previewUrlRef = useRef('');
+  const uploadAbortRef = useRef({
+    cancelled: false,
+    xhrs: new Set(),
+    pollController: null,
+    pollTimeoutId: null,
+    pollCancelReject: null,
+    uploadId: '',
+    inFinalization: false,
+  });
 
   useEffect(() => {
     previewUrlRef.current = previewUrl;
   }, [previewUrl]);
 
   useEffect(() => {
+    const abortState = uploadAbortRef.current;
     return () => {
+      abortState.cancelled = true;
+      abortState.xhrs.forEach((xhr) => xhr.abort());
+      abortState.xhrs.clear();
+      if (abortState.pollController) {
+        abortState.pollController.abort();
+        abortState.pollController = null;
+      }
+      if (abortState.pollCancelReject) {
+        abortState.pollCancelReject();
+      } else if (abortState.pollTimeoutId !== null) {
+        clearTimeout(abortState.pollTimeoutId);
+        abortState.pollTimeoutId = null;
+      }
       if (!publishedRef.current && previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
       }
@@ -1313,6 +1611,7 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
     }
 
     setError('');
+    setPendingSession(null);
     if (previewUrl) URL.revokeObjectURL(previewUrl);
 
     const objectUrl = URL.createObjectURL(file);
@@ -1347,10 +1646,606 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
     handleVideoFileSelect(dropped);
   };
 
+  const cancelActiveUpload = () => {
+    const ctrl = uploadAbortRef.current;
+    ctrl.cancelled = true;
+    ctrl.xhrs.forEach((xhr) => xhr.abort());
+    ctrl.xhrs.clear();
+    if (ctrl.pollController) {
+      ctrl.pollController.abort();
+      ctrl.pollController = null;
+    }
+    if (ctrl.pollCancelReject) {
+      ctrl.pollCancelReject();
+    } else if (ctrl.pollTimeoutId !== null) {
+      clearTimeout(ctrl.pollTimeoutId);
+      ctrl.pollTimeoutId = null;
+    }
+    const activeUploadId = ctrl.uploadId;
+    ctrl.uploadId = '';
+    ctrl.inFinalization = false;
+    setPendingSession(null);
+    if (activeUploadId && HAS_BACKEND && authToken) {
+      fetch(`${API_BASE_URL}/api/uploads/${encodeURIComponent(activeUploadId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'X-Client-Id': clientId,
+        },
+      }).catch(() => {});
+    }
+    setUploading(false);
+    setProgress(0);
+    setUploadStatusText('');
+  };
+
+  const sendBinaryChunk = (uploadId, chunkIndex, chunkBlob, onChunkProgress) => {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      const ctrl = uploadAbortRef.current;
+      ctrl.xhrs.add(xhr);
+      xhr.open(
+        'PUT',
+        `${API_BASE_URL}/api/uploads/${encodeURIComponent(uploadId)}/chunks/${chunkIndex}`
+      );
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (clientId) {
+        xhr.setRequestHeader('X-Client-Id', clientId);
+      }
+      if (authToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${authToken}`);
+      }
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onChunkProgress) {
+          onChunkProgress(evt.loaded);
+        }
+      };
+      xhr.onload = () => {
+        ctrl.xhrs.delete(xhr);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve();
+          return;
+        }
+        let msg = `Chunk ${chunkIndex + 1} failed (${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText);
+          if (parsed?.detail) msg = parsed.detail;
+        } catch {
+          // ignore non-JSON error
+        }
+        const err = new Error(msg);
+        err.status = xhr.status;
+        reject(err);
+      };
+      xhr.onabort = () => {
+        ctrl.xhrs.delete(xhr);
+        const err = new Error('Upload cancelled.');
+        err.aborted = true;
+        reject(err);
+      };
+      xhr.onerror = () => {
+        ctrl.xhrs.delete(xhr);
+        reject(new Error(`Network error uploading chunk ${chunkIndex + 1}`));
+      };
+      xhr.send(chunkBlob);
+    });
+  };
+
+  const sleepForPoll = (ms) => {
+    return new Promise((resolve, reject) => {
+      const ctrl = uploadAbortRef.current;
+      if (ctrl.cancelled) {
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.aborted = true;
+        reject(abortErr);
+        return;
+      }
+      const tid = window.setTimeout(() => {
+        ctrl.pollTimeoutId = null;
+        ctrl.pollCancelReject = null;
+        if (ctrl.cancelled) {
+          const abortErr = new Error('Upload cancelled.');
+          abortErr.aborted = true;
+          reject(abortErr);
+          return;
+        }
+        resolve();
+      }, ms);
+      ctrl.pollTimeoutId = tid;
+      ctrl.pollCancelReject = () => {
+        clearTimeout(tid);
+        ctrl.pollTimeoutId = null;
+        ctrl.pollCancelReject = null;
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.aborted = true;
+        reject(abortErr);
+      };
+    });
+  };
+
+  const triggerCompleteOnce = async (uploadId) => {
+    const ctrl = uploadAbortRef.current;
+    const controller = new AbortController();
+    ctrl.pollController = controller;
+    try {
+      return await fetch(
+        `${API_BASE_URL}/api/uploads/${encodeURIComponent(uploadId)}/complete`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            'X-Client-Id': clientId,
+          },
+          signal: controller.signal,
+        }
+      );
+    } finally {
+      if (ctrl.pollController === controller) {
+        ctrl.pollController = null;
+      }
+    }
+  };
+
+  const pollUploadStatus = async (uploadId, initialDelayMs = 400) => {
+    const ctrl = uploadAbortRef.current;
+    ctrl.inFinalization = true;
+    let delayMs = initialDelayMs;
+    let consecutiveTransientErrors = 0;
+    let retriggerCount = 0;
+    let retriggeredPendingStreak = false;
+
+    while (!ctrl.cancelled) {
+      if (delayMs > 0) {
+        await sleepForPoll(delayMs);
+      }
+      delayMs = UPLOAD_STATUS_POLL_INTERVAL_MS;
+
+      if (ctrl.cancelled) {
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+
+      const controller = new AbortController();
+      ctrl.pollController = controller;
+      let statusRes;
+      try {
+        statusRes = await fetch(
+          `${API_BASE_URL}/api/uploads/${encodeURIComponent(uploadId)}`,
+          {
+            headers: {
+              Authorization: `Bearer ${authToken}`,
+              'X-Client-Id': clientId,
+            },
+            signal: controller.signal,
+          }
+        );
+      } catch (fetchErr) {
+        if (ctrl.cancelled || fetchErr?.name === 'AbortError') {
+          const abortErr = new Error('Upload cancelled.', { cause: fetchErr });
+          abortErr.aborted = true;
+          throw abortErr;
+        }
+        consecutiveTransientErrors += 1;
+        if (consecutiveTransientErrors > MAX_STATUS_POLL_ERRORS) {
+          throw new Error(
+            'Lost connection while checking upload status. Your chunks are preserved—click "Check Upload Status" to retry.',
+            { cause: fetchErr }
+          );
+        }
+        setUploadStatusText('Waiting to reconnect to check upload status...');
+        continue;
+      } finally {
+        if (ctrl.pollController === controller) {
+          ctrl.pollController = null;
+        }
+      }
+
+      if (statusRes.status === 401) {
+        const msg = await readErrorDetail(statusRes, 'Authentication required.');
+        const err = new Error(msg);
+        err.status = 401;
+        throw err;
+      }
+
+      if (statusRes.status === 404) {
+        setPendingSession(null);
+        ctrl.uploadId = '';
+        ctrl.inFinalization = false;
+        const msg = await readErrorDetail(statusRes, 'Upload session not found.');
+        const err = new Error(msg);
+        err.status = 404;
+        throw err;
+      }
+
+      if ([429, 502, 503, 504].includes(statusRes.status)) {
+        consecutiveTransientErrors += 1;
+        if (consecutiveTransientErrors > MAX_STATUS_POLL_ERRORS) {
+          throw new Error(
+            `Server returned ${statusRes.status} while checking upload status. Your chunks are preserved—click "Check Upload Status" to retry.`
+          );
+        }
+        if (statusRes.status === 429) {
+          const retryAfter = Number(statusRes.headers.get('Retry-After') || '0');
+          if (Number.isFinite(retryAfter) && retryAfter > 0) {
+            delayMs = Math.max(UPLOAD_STATUS_POLL_INTERVAL_MS, retryAfter * 1000);
+          }
+        }
+        setUploadStatusText(
+          `Server busy (${statusRes.status}) — continuing status check...`
+        );
+        continue;
+      }
+
+      if (!statusRes.ok) {
+        const msg = await readErrorDetail(
+          statusRes,
+          `Could not check upload status (${statusRes.status})`
+        );
+        const err = new Error(msg);
+        err.status = statusRes.status;
+        throw err;
+      }
+
+      consecutiveTransientErrors = 0;
+      const statusData = await statusRes.json();
+
+      if (statusData.status === 'completed') {
+        let publishedVideo = statusData.video;
+        if ((!publishedVideo || !publishedVideo.id) && statusData.videoId) {
+          const videoRes = await fetch(
+            `${API_BASE_URL}/api/videos/${encodeURIComponent(statusData.videoId)}?count_view=false`
+          );
+          if (videoRes.ok) {
+            publishedVideo = await videoRes.json();
+          }
+        }
+        if (publishedVideo && publishedVideo.id) {
+          ctrl.uploadId = '';
+          ctrl.inFinalization = false;
+          setPendingSession(null);
+          setProgress(100);
+          setUploadStatusText('Processing complete!');
+          return publishedVideo;
+        }
+        throw new Error('Upload completed on server, but video details could not be loaded.');
+      }
+
+      if (statusData.status === 'failed') {
+        ctrl.inFinalization = false;
+        throw new Error(statusData.error || 'Server failed to assemble uploaded chunks.');
+      }
+
+      if (statusData.status === 'aborted') {
+        ctrl.uploadId = '';
+        ctrl.inFinalization = false;
+        setPendingSession(null);
+        const abortErr = new Error('Upload cancelled.');
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+
+      if (statusData.status === 'pending') {
+        if (!retriggeredPendingStreak && retriggerCount < 3) {
+          retriggeredPendingStreak = true;
+          retriggerCount += 1;
+          setUploadStatusText('Retrying finalization request on server...');
+          try {
+            const retryComplete = await triggerCompleteOnce(uploadId);
+            if (retryComplete.ok) {
+              const retryData = await retryComplete.json();
+              if (retryData?.status === 'completed' && retryData?.video?.id) {
+                ctrl.uploadId = '';
+                ctrl.inFinalization = false;
+                setPendingSession(null);
+                setProgress(100);
+                setUploadStatusText('Processing complete!');
+                return retryData.video;
+              }
+            } else if (![502, 503, 504].includes(retryComplete.status)) {
+              const msg = await readErrorDetail(
+                retryComplete,
+                `Could not finalize upload (${retryComplete.status})`
+              );
+              const err = new Error(msg);
+              err.status = retryComplete.status;
+              throw err;
+            }
+          } catch (retryErr) {
+            if (retryErr?.aborted || ctrl.cancelled || retryErr?.name === 'AbortError') {
+              const abortErr = new Error('Upload cancelled.', { cause: retryErr });
+              abortErr.aborted = true;
+              throw abortErr;
+            }
+            if (retryErr?.status) {
+              throw retryErr;
+            }
+          }
+        } else if (
+          Array.isArray(statusData.receivedChunks) &&
+          statusData.totalChunks > 0 &&
+          statusData.receivedChunks.length < statusData.totalChunks
+        ) {
+          throw new Error(
+            `Upload incomplete (${statusData.receivedChunks.length} of ${statusData.totalChunks} chunks received on server).`
+          );
+        }
+      } else {
+        retriggeredPendingStreak = false;
+        if (statusData.stage === 'probing') {
+          setUploadStatusText('Inspecting video streams with FFprobe...');
+        } else if (
+          typeof statusData.assembledBytes === 'number' &&
+          statusData.fileSize > 0
+        ) {
+          const mergePct = Math.min(
+            99,
+            Math.round((statusData.assembledBytes / statusData.fileSize) * 100)
+          );
+          setUploadStatusText(
+            `Merging chunks on server (${formatBytes(statusData.assembledBytes)} / ${formatBytes(
+              statusData.fileSize
+            )}, ${mergePct}%)...`
+          );
+        } else {
+          setUploadStatusText('Merging chunks on server in background...');
+        }
+      }
+    }
+
+    const abortErr = new Error('Upload cancelled.');
+    abortErr.aborted = true;
+    throw abortErr;
+  };
+
+  const finalizeChunkedUpload = async (uploadId, fileMeta = null) => {
+    const ctrl = uploadAbortRef.current;
+    ctrl.inFinalization = true;
+    setProgress(99);
+    setUploadStatusText('Starting background assembly on server...');
+    setPendingSession({
+      uploadId,
+      fileName: fileMeta?.name || videoFile?.name || '',
+      fileSize: fileMeta?.size || videoFile?.size || 0,
+    });
+
+    let completeRes = null;
+    let completeNetworkError = null;
+    try {
+      completeRes = await triggerCompleteOnce(uploadId);
+    } catch (err) {
+      if (err?.aborted || ctrl.cancelled || err?.name === 'AbortError') {
+        const abortErr = new Error('Upload cancelled.', { cause: err });
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+      completeNetworkError = err;
+    }
+
+    // Never auto-call DELETE on 504/502/503/network timeout during finalization; poll status instead.
+    if (
+      completeNetworkError ||
+      (completeRes && [502, 503, 504].includes(completeRes.status))
+    ) {
+      const reason = completeRes ? `HTTP ${completeRes.status}` : 'network timeout';
+      setUploadStatusText(
+        `Finalization returned ${reason} — polling server assembly status...`
+      );
+      return await pollUploadStatus(uploadId, 1000);
+    }
+
+    if (!completeRes.ok) {
+      const msg = await readErrorDetail(
+        completeRes,
+        `Could not finalize upload (${completeRes.status})`
+      );
+      const err = new Error(msg);
+      err.status = completeRes.status;
+      throw err;
+    }
+
+    const completeData = await completeRes.json();
+    if (completeData?.status === 'completed' && completeData?.video?.id) {
+      ctrl.uploadId = '';
+      ctrl.inFinalization = false;
+      setPendingSession(null);
+      setProgress(100);
+      setUploadStatusText('Processing complete!');
+      return completeData.video;
+    }
+    if (completeData?.id && completeData?.streamUrl) {
+      ctrl.uploadId = '';
+      ctrl.inFinalization = false;
+      setPendingSession(null);
+      setProgress(100);
+      setUploadStatusText('Processing complete!');
+      return completeData;
+    }
+
+    setUploadStatusText('Merging chunks on server in background...');
+    return await pollUploadStatus(uploadId, 400);
+  };
+
+  const initChunkedSession = async (file, thumbBlob, metaFields, chunkSizeBytes) => {
+    const initForm = new FormData();
+    initForm.append('title', metaFields.title);
+    initForm.append('description', metaFields.description);
+    initForm.append('category', metaFields.category);
+    initForm.append('visibility', metaFields.visibility);
+    initForm.append('tags', metaFields.tags);
+    initForm.append('duration', metaFields.duration);
+    initForm.append('channel', metaFields.channel);
+    initForm.append('filename', file.name || 'upload.mp4');
+    initForm.append('fileSize', String(file.size));
+    initForm.append('contentType', file.type || 'video/mp4');
+    initForm.append('chunkSize', String(chunkSizeBytes));
+    if (thumbBlob) {
+      initForm.append('thumbnail', thumbBlob, thumbBlob.name || 'thumb.jpg');
+    }
+
+    return await fetch(`${API_BASE_URL}/api/uploads/init`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'X-Client-Id': clientId,
+      },
+      body: initForm,
+    });
+  };
+
+  const uploadViaChunks = async (file, thumbBlob, metaFields) => {
+    const ctrl = uploadAbortRef.current;
+    ctrl.cancelled = false;
+    ctrl.uploadId = '';
+    ctrl.inFinalization = false;
+    setPendingSession(null);
+    setUploadStatusText('Starting chunked upload session...');
+
+    const preferredChunkSize = isLocalUploadConnection
+      ? LOCAL_UPLOAD_CHUNK_SIZE_BYTES
+      : UPLOAD_CHUNK_SIZE_BYTES;
+    let initRes = await initChunkedSession(file, thumbBlob, metaFields, preferredChunkSize);
+    if (initRes.status === 400 && preferredChunkSize > UPLOAD_CHUNK_SIZE_BYTES) {
+      initRes = await initChunkedSession(file, thumbBlob, metaFields, UPLOAD_CHUNK_SIZE_BYTES);
+    }
+
+    if (!initRes.ok) {
+      const msg = await readErrorDetail(initRes, `Could not start upload (${initRes.status})`);
+      const err = new Error(msg);
+      err.status = initRes.status;
+      throw err;
+    }
+
+    const { uploadId, chunkSize, totalChunks } = await initRes.json();
+    ctrl.uploadId = uploadId;
+
+    const chunkLoadedBytes = new Array(totalChunks).fill(0);
+    const updateOverallProgress = () => {
+      let totalLoaded = 0;
+      for (let i = 0; i < chunkLoadedBytes.length; i += 1) {
+        totalLoaded += chunkLoadedBytes[i];
+      }
+      const overallPct = Math.min(99, Math.round((totalLoaded / file.size) * 99));
+      setProgress(overallPct);
+    };
+
+    const concurrency = isLocalUploadConnection
+      ? Math.min(LOCAL_CHUNK_UPLOAD_CONCURRENCY, totalChunks)
+      : 1;
+    let nextChunkIndex = 0;
+    let completedChunks = 0;
+    let uploadFailed = false;
+
+    const uploadWorker = async () => {
+      while (!ctrl.cancelled && !uploadFailed) {
+        const chunkIndex = nextChunkIndex;
+        if (chunkIndex >= totalChunks) return;
+        nextChunkIndex += 1;
+
+        const start = chunkIndex * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const expectedLen = end - start;
+        const slice = file.slice(start, end);
+
+        let sent = false;
+        let lastErr = null;
+        for (let attempt = 0; attempt <= MAX_CHUNK_UPLOAD_RETRIES; attempt += 1) {
+          if (ctrl.cancelled || uploadFailed) {
+            const abortErr = new Error('Upload cancelled.');
+            abortErr.aborted = true;
+            throw abortErr;
+          }
+          setUploadStatusText(
+            `Uploading chunk ${Math.min(completedChunks + 1, totalChunks)} of ${totalChunks}${
+              attempt > 0 ? ` (retry ${attempt}/${MAX_CHUNK_UPLOAD_RETRIES})` : ''
+            }...`
+          );
+          try {
+            chunkLoadedBytes[chunkIndex] = 0;
+            await sendBinaryChunk(uploadId, chunkIndex, slice, (loaded) => {
+              chunkLoadedBytes[chunkIndex] = Math.min(loaded, expectedLen);
+              updateOverallProgress();
+            });
+            chunkLoadedBytes[chunkIndex] = expectedLen;
+            completedChunks += 1;
+            updateOverallProgress();
+            sent = true;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (err?.aborted) throw err;
+            const status = err?.status;
+            const retryable = !status || status >= 500 || status === 408 || status === 429;
+            if (!retryable || attempt >= MAX_CHUNK_UPLOAD_RETRIES) {
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+          }
+        }
+        if (!sent && lastErr) throw lastErr;
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => uploadWorker()));
+    } catch (err) {
+      uploadFailed = true;
+      ctrl.xhrs.forEach((xhr) => xhr.abort());
+      ctrl.xhrs.clear();
+      throw err;
+    }
+
+    if (ctrl.cancelled) {
+      const abortErr = new Error('Upload cancelled.');
+      abortErr.aborted = true;
+      throw abortErr;
+    }
+
+    return await finalizeChunkedUpload(uploadId, file);
+  };
+
+  const handleCheckPendingUpload = async () => {
+    if (!pendingSession?.uploadId || uploading) return;
+    if (UPLOAD_API_ENDPOINT && !authToken) {
+      onAuthRequired('sign in to check upload status.');
+      return;
+    }
+    setError('');
+    setUploading(true);
+    setProgress(99);
+    setUploadStatusText('Checking upload status on server...');
+    const ctrl = uploadAbortRef.current;
+    ctrl.cancelled = false;
+    ctrl.uploadId = pendingSession.uploadId;
+    ctrl.inFinalization = true;
+
+    try {
+      const videoResult = await pollUploadStatus(pendingSession.uploadId, 0);
+      if (videoResult && videoResult.id) {
+        onPublishVideo(videoResult);
+      }
+    } catch (err) {
+      if (err?.aborted) {
+        setUploading(false);
+        setProgress(0);
+        setUploadStatusText('');
+        return;
+      }
+      if (err?.status === 401) {
+        onAuthRequired('your session expired. Sign in to check upload status.');
+      }
+      setError(err.message || 'Could not check upload status.');
+      setUploadStatusText('');
+      setUploading(false);
+    }
+  };
+
   const uploadViaApiOrSimulate = (formData) => {
     return new Promise((resolve, reject) => {
       if (UPLOAD_API_ENDPOINT) {
         const xhr = new XMLHttpRequest();
+        const ctrl = uploadAbortRef.current;
+        ctrl.xhrs.add(xhr);
         xhr.open('POST', UPLOAD_API_ENDPOINT);
         if (clientId) {
           xhr.setRequestHeader('X-Client-Id', clientId);
@@ -1364,6 +2259,7 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
           }
         };
         xhr.onload = () => {
+          ctrl.xhrs.delete(xhr);
           if (xhr.status >= 200 && xhr.status < 300) {
             try {
               resolve(JSON.parse(xhr.responseText));
@@ -1383,7 +2279,16 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
             reject(err);
           }
         };
-        xhr.onerror = () => reject(new Error('Network error during upload'));
+        xhr.onabort = () => {
+          ctrl.xhrs.delete(xhr);
+          const err = new Error('Upload cancelled.');
+          err.aborted = true;
+          reject(err);
+        };
+        xhr.onerror = () => {
+          ctrl.xhrs.delete(xhr);
+          reject(new Error('Network error during upload'));
+        };
         xhr.send(formData);
         return;
       }
@@ -1426,30 +2331,51 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
 
     setUploading(true);
     setProgress(0);
+    setUploadStatusText('Uploading video...');
 
     try {
       const resolvedDuration = duration === '0:00' ? '0:10' : duration;
-      const formData = new FormData();
-      formData.append('title', trimmedTitle);
-      formData.append('description', description.trim());
-      formData.append('category', category);
-      formData.append('visibility', visibility);
-      formData.append('tags', tagsInput);
-      formData.append('duration', resolvedDuration);
-      formData.append('channel', channelName || 'Your Channel');
-      if (videoFile) formData.append('video', videoFile);
-      else formData.append('streamUrl', remoteUrl.trim());
-
+      let resolvedThumb = null;
       if (thumbnailFile) {
-        formData.append('thumbnail', thumbnailFile, thumbnailFile.name || 'thumb.jpg');
+        resolvedThumb = thumbnailFile;
       } else if (thumbnailUrl) {
-        const thumbBlob = dataUrlToBlob(thumbnailUrl);
-        if (thumbBlob) {
-          formData.append('thumbnail', thumbBlob, 'thumb.jpg');
-        }
+        resolvedThumb = dataUrlToBlob(thumbnailUrl);
       }
 
-      const apiResponse = await uploadViaApiOrSimulate(formData);
+      let apiResponse;
+      if (
+        HAS_BACKEND &&
+        sourceMode === 'file' &&
+        videoFile &&
+        videoFile.size >= CHUNK_UPLOAD_THRESHOLD_BYTES
+      ) {
+        apiResponse = await uploadViaChunks(videoFile, resolvedThumb, {
+          title: trimmedTitle,
+          description: description.trim(),
+          category,
+          visibility,
+          tags: tagsInput,
+          duration: resolvedDuration,
+          channel: channelName || 'Your Channel',
+        });
+      } else {
+        const formData = new FormData();
+        formData.append('title', trimmedTitle);
+        formData.append('description', description.trim());
+        formData.append('category', category);
+        formData.append('visibility', visibility);
+        formData.append('tags', tagsInput);
+        formData.append('duration', resolvedDuration);
+        formData.append('channel', channelName || 'Your Channel');
+        if (videoFile) formData.append('video', videoFile);
+        else formData.append('streamUrl', remoteUrl.trim());
+
+        if (resolvedThumb) {
+          formData.append('thumbnail', resolvedThumb, resolvedThumb.name || 'thumb.jpg');
+        }
+        apiResponse = await uploadViaApiOrSimulate(formData);
+      }
+
       if (apiResponse && apiResponse.id) {
         onPublishVideo(apiResponse);
         return;
@@ -1484,10 +2410,17 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
         comments: [],
       });
     } catch (err) {
+      if (err?.aborted) {
+        setUploading(false);
+        setProgress(0);
+        setUploadStatusText('');
+        return;
+      }
       if (err?.status === 401) {
         onAuthRequired('your session expired. Sign in to upload.');
       }
       setError(err.message || 'Upload failed.');
+      setUploadStatusText('');
       setUploading(false);
     }
   };
@@ -1535,8 +2468,16 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
               <h3>{videoFile ? videoFile.name : 'Drag & drop your video file here'}</h3>
               <p>
                 {videoFile
-                  ? `${formatBytes(videoFile.size)} • Duration ${duration}`
-                  : 'MP4, WebM, or MOV supported'}
+                  ? `${formatBytes(videoFile.size)} • Duration ${duration}${
+                      videoFile.size >= CHUNK_UPLOAD_THRESHOLD_BYTES
+                        ? isLocalUploadConnection
+                          ? ' • Chunked 50 MB upload (direct localhost)'
+                          : ' • Chunked 10 MB upload (Cloudflare Tunnel safe)'
+                        : ''
+                    }`
+                  : isLocalUploadConnection
+                    ? 'MP4, WebM, or MOV supported (multi-GB files upload directly in 50 MB chunks)'
+                    : 'MP4, WebM, or MOV supported (multi-GB files upload automatically in 10 MB chunks)'}
               </p>
               <label className="btn btn-secondary file-trigger">
                 {videoFile ? 'Choose Another File' : 'Browse Files'}
@@ -1671,12 +2612,39 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
             </div>
           </div>
 
+          {!isLocalUploadConnection &&
+            sourceMode === 'file' &&
+            videoFile &&
+            videoFile.size >= LARGE_FILE_TUNNEL_NOTICE_BYTES && (
+              <div className="form-info">
+                Large file detected ({formatBytes(videoFile.size)}). Uploading over a tunnel
+                can take hours—if you are on your own PC, open{' '}
+                <a href="http://localhost" target="_blank" rel="noreferrer">
+                  http://localhost
+                </a>{' '}
+                to upload directly (~3–5 min for 30 GB).
+              </div>
+            )}
+
           {error && <div className="form-error">{error}</div>}
+
+          {pendingSession && !uploading && (
+            <div className="form-info">
+              <span>
+                Chunks are uploaded for{' '}
+                <strong>{pendingSession.fileName || pendingSession.uploadId}</strong>. You can
+                poll the server without re-uploading.
+              </span>
+            </div>
+          )}
 
           {uploading && (
             <div className="progress-wrap" aria-live="polite">
               <div className="progress-labels">
-                <span>{progress < 100 ? 'Uploading video...' : 'Processing complete!'}</span>
+                <span>
+                  {uploadStatusText ||
+                    (progress < 100 ? 'Uploading video...' : 'Processing complete!')}
+                </span>
                 <span>{progress}%</span>
               </div>
               <div className="progress-track">
@@ -1689,11 +2657,25 @@ function UploadPage({ channelName, clientId, authToken, onAuthRequired, onPublis
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={onCancel}
-              disabled={uploading}
+              onClick={() => {
+                if (uploading) {
+                  cancelActiveUpload();
+                } else {
+                  onCancel();
+                }
+              }}
             >
-              Cancel
+              {uploading ? 'Cancel Upload' : 'Cancel'}
             </button>
+            {pendingSession && !uploading && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleCheckPendingUpload}
+              >
+                Check Upload Status
+              </button>
+            )}
             <button type="submit" className="btn btn-primary" disabled={uploading}>
               {uploading ? 'Publishing...' : 'Publish Video'}
             </button>
@@ -3312,6 +4294,53 @@ export default function App() {
     return true;
   };
 
+  const handleAddAudioTrack = async (videoId, audioFile, language, title = '') => {
+    if (!requireAuth('Sign in to add audio tracks.')) return null;
+    if (!HAS_BACKEND) {
+      showToast('Backend API required for FFmpeg audio muxing');
+      return null;
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append('audio', audioFile, audioFile.name || 'track.mp3');
+      formData.append('language', language || 'eng');
+      formData.append('title', title || '');
+
+      const res = await fetch(
+        `${API_BASE_URL}/api/videos/${encodeURIComponent(videoId)}/audio-tracks`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${authToken}`,
+            'X-Client-Id': clientId,
+          },
+          body: formData,
+        }
+      );
+      if (!res.ok) {
+        const msg = await readErrorDetail(res, `Failed to add audio track (${res.status})`);
+        const err = new Error(msg);
+        err.status = res.status;
+        throw err;
+      }
+      const updatedVideo = await res.json();
+      freshWatchVideoRef.current.set(videoId, updatedVideo);
+      setVideos((prev) => prev.map((v) => (v.id === videoId ? updatedVideo : v)));
+      refreshProfile();
+      showToast(`Audio track (${language}) added with FFmpeg`);
+      return updatedVideo;
+    } catch (err) {
+      console.error('Add audio track failed:', err);
+      if (err?.status === 401) {
+        handleApiUnauthorized('Sign in to add audio tracks.');
+      } else {
+        showToast(err?.message || 'Could not mux audio track');
+      }
+      return null;
+    }
+  };
+
   const handlePublishVideo = (newVideo) => {
     watchFetchCacheRef.current = null;
     setVideos((prev) => [newVideo, ...prev]);
@@ -3414,6 +4443,7 @@ export default function App() {
           onAddComment={handleAddComment}
           onDeleteComment={handleDeleteComment}
           onDeleteVideo={handleDeleteVideo}
+          onAddAudioTrack={handleAddAudioTrack}
           onOpenVideo={openVideo}
           onNavigateHome={() => navigate({ page: 'home', videoId: null })}
           onNavigateUpload={handleGuardedNavigateUpload}
@@ -4372,6 +5402,22 @@ textarea {
   font-size: 0.88rem;
 }
 
+.form-info {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--tag-bg);
+  border: 1px solid var(--active-border);
+  color: var(--active-text);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.form-info a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
 .form-actions,
 .empty-actions {
   display: flex;
@@ -4962,6 +6008,64 @@ textarea {
 
 .account-add-btn {
   color: var(--active-text);
+}
+
+.toolbar-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.toolbar-select {
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.toolbar-select:focus {
+  outline: none;
+  border-color: var(--active-border);
+}
+
+.audio-track-panel {
+  margin-top: 12px;
+  padding: 14px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audio-track-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.9rem;
+}
+
+.audio-track-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.audio-lang-select {
+  padding: 9px 12px;
+  border-radius: 10px;
+}
+
+.audio-title-input {
+  flex: 1;
+  min-width: 180px;
 }
 
 @media (max-width: 760px) {

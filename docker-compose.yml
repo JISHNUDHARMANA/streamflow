@@ -45,8 +45,9 @@ services:
       MEDIA_DIR: /app/Backend/uploads
       RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
       RATE_LIMIT_FAIL_OPEN: ${RATE_LIMIT_FAIL_OPEN:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-${JWT_SECRET:-streamflow-dev-jwt-secret-change-in-production-32b}}
-      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-60}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-1440}
       OWNER_USERNAME: ${OWNER_USERNAME:-owner}
       OWNER_EMAIL: ${OWNER_EMAIL:-owner@streamflow.local}
       OWNER_PASSWORD: ${OWNER_PASSWORD:-owner12345}
@@ -78,6 +79,27 @@ services:
       - "${FRONTEND_PORT:-80}:80"
     depends_on:
       backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:80/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: streamflow-cloudflared
+    profiles:
+      - tunnel
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --protocol http2 run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      frontend:
         condition: service_healthy
 
 volumes:

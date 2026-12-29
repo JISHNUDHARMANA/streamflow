@@ -1,0 +1,29 @@
+# Python / uv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Node / Frontend build artifacts
+Frontend/node_modules/
+Frontend/dist/
+
+# Local databases & runtime media (stored on Railway volume in production)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+Backend/uploads/
+Backend/media/videos/
+Backend/media/thumbnails/
+Backend/media/avatars/

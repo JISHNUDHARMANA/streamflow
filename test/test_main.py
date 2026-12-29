@@ -258,6 +258,38 @@ def test_unified_auth_video_engagement_profile_and_owner_control() -> None:
         assert client.get("/api/profile", headers=_bearer(alice_token)).json()["avatarUrl"] == av_url
         assert client.get(f"/api/auth/users/{alice_user['id']}/avatar").content == avatar_bytes
 
+        # Forwarded HTTPS tunnel headers + CORS headers work cleanly end-to-end
+        tunnel_profile = client.get(
+            "/api/profile",
+            headers={
+                **_bearer(alice_token),
+                "Origin": "https://stream.example.com",
+                "X-Forwarded-Proto": "https",
+                "X-Forwarded-Host": "stream.example.com",
+            },
+        )
+        assert tunnel_profile.status_code == 200, tunnel_profile.text
+        tunnel_data = tunnel_profile.json()
+        assert tunnel_data["avatarUrl"].startswith("https://stream.example.com/api/auth/users/")
+        assert tunnel_data["videos"][0]["streamUrl"] == f"https://stream.example.com/api/videos/{video_id}/stream"
+        assert tunnel_profile.headers.get("access-control-allow-origin") == "*"
+        exposed = {
+            h.strip().lower()
+            for h in (tunnel_profile.headers.get("access-control-expose-headers") or "").split(",")
+        }
+        assert {"accept-ranges", "content-range", "content-length"}.issubset(exposed)
+
+        preflight = client.options(
+            f"/api/videos/{video_id}/stream",
+            headers={
+                "Origin": "https://stream.example.com",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Range, Authorization",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+
         # 5) Bob gets 403 trying to mutate Alice's data or owner-only rate-limit config
         assert (
             client.delete(
@@ -348,6 +380,36 @@ def test_unified_rate_limit_middleware_through_main_app() -> None:
         prof_resp = client.get("/api/profile", headers=_bearer(token))
         assert prof_resp.status_code == 200, prof_resp.text
         assert int(prof_resp.headers.get("X-RateLimit-Limit", "0")) > 0
+
+        # Chunked upload uses video_upload_chunk (1000 req/min), so >10 chunks succeed without hitting video_upload 10/hour cap
+        chunk_bytes = b"Z" * 1024
+        init_res = client.post(
+            "/api/uploads/init",
+            data={
+                "title": "Many Chunks RL Test",
+                "filename": "big.mp4",
+                "fileSize": str(12 * 1024),
+                "chunkSize": "1024",
+            },
+            headers=_bearer(token),
+        )
+        assert init_res.status_code == 201, init_res.text
+        up_id = init_res.json()["uploadId"]
+        for c_idx in range(12):
+            c_res = client.put(
+                f"/api/uploads/{up_id}/chunks/{c_idx}",
+                content=chunk_bytes,
+                headers={**_bearer(token), "Content-Type": "application/octet-stream"},
+            )
+            assert c_res.status_code == 200, c_res.text
+            assert c_res.headers.get("X-RateLimit-Task") == "video_upload_chunk"
+        comp_res = client.post(f"/api/uploads/{up_id}/complete", headers=_bearer(token))
+        assert comp_res.status_code == 202, comp_res.text
+        assert comp_res.json()["status"] == "assembling"
+        status_res = client.get(f"/api/uploads/{up_id}", headers=_bearer(token))
+        assert status_res.status_code == 200, status_res.text
+        assert status_res.json()["status"] == "completed"
+        assert status_res.json()["videoId"]
 
 
 def test_unified_app_accepts_every_request_when_redis_fails() -> None:
